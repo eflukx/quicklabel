@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use ql_raster::{Brand, Media};
 use serde::{Deserialize, Serialize};
 
 /// The settings.
@@ -47,17 +48,21 @@ pub struct Layout {
 }
 
 /// How one printer prints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrinterOptions {
     /// 600 dpi along the tape, when the model has it: sharper, a little slower.
     pub high_resolution: bool,
+    /// A Zebra's labels, as a media id (`z57x19`): it can't tell. Empty: the first standard
+    /// size as long as it measured.
+    pub label_size: String,
 }
 
 impl Default for PrinterOptions {
     fn default() -> Self {
         Self {
             high_resolution: true,
+            label_size: String::new(),
         }
     }
 }
@@ -102,7 +107,20 @@ impl Settings {
     /// How the printer at `host` prints.
     #[must_use]
     pub fn printer(&self, host: &str) -> PrinterOptions {
-        self.printer_options.get(host).copied().unwrap_or_default()
+        self.printer_options.get(host).cloned().unwrap_or_default()
+    }
+
+    /// The labels of the Zebra at `host`: as set, else the first standard size as long as
+    /// it measured (`measured` dots, from its status), else the first standard size.
+    #[must_use]
+    pub fn zebra_media(&self, host: &str, measured: u32) -> &'static Media {
+        let set = self
+            .printer_options
+            .get(host)
+            .and_then(|options| Media::by_id(&options.label_size))
+            .filter(|media| media.brand == Brand::Zebra);
+        set.or_else(|| Media::zebra_measured(measured).first().copied())
+            .unwrap_or(&Media::of(Brand::Zebra)[0])
     }
 
     /// The labels' typeface.

@@ -1,7 +1,8 @@
 # CLAUDE.md
 
-**Quick label**: iotta's one-window tool to print a few lines on a Brother QL label printer
-(Ctrl+Enter), from a hotkey or the command line. Rust, egui. Open source (MIT/Apache-2.0).
+**Quick label**: iotta's one-window tool to print a few lines on a Brother QL (or, on USB,
+Zebra) label printer (Ctrl+Enter), from a hotkey or the command line. Rust, egui. Open source
+(MIT/Apache-2.0).
 
 - Windows is the production platform: develop on WSL, cross-compile with
   `--target x86_64-pc-windows-gnu`, test the `.exe` (with `quicklabel.com` and `install.ps1`).

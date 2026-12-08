@@ -1,6 +1,6 @@
 # Quick label
 
-**Type a few lines, press Ctrl+Enter, and the label comes out of your Brother QL.**
+**Type a few lines, press Ctrl+Enter, and the label comes out of your Brother QL (or Zebra).**
 
 No driver, no layout program, no dialogs: a small window under a hotkey that sets your text as
 large as it fits on the tape that's loaded, and prints it.
@@ -36,13 +36,19 @@ Put `quicklabel.exe` and `install.ps1` in one folder and run `install.ps1` (righ
 with PowerShell). It copies the exe and adds Quick label to the Start menu. One file, nothing
 else needed: fonts and texts are inside.
 
-The first time, Settings opens by itself: **Search the network** finds the Brother QL printers,
-or type one's address. A QL plugged in on USB shows up there by itself.
+The first time, Settings opens by itself: **Search for printers** finds the Brother QL printers
+on the network and the printers on USB, or type one's address. A printer plugged in on USB
+shows up there by itself.
 
 ![Settings: a QL on USB and the same one on the network, both ready with 50 mm tape](docs/printers.png)
 
 Works with the QL-710W and QL-810W (tested), and the QL-720NW, 800 and 820NWB. USB needs no
 Brother driver: Windows' own "USB Printing Support" does it (not WinUSB/libusb from Zadig).
+
+Zebra printers on USB work too (tested: GK420t, 203 dpi), next to Zebra's own driver. A Zebra
+can't tell which labels are loaded, only how long they are: pick the size in Settings, from the
+standard ones (38 × 19, 57 × 19 mm, …); those as long as the printer measured are marked. A
+Zebra has no cutter, so there are no cut options for it.
 
 ## Using it
 

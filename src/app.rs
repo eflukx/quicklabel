@@ -6,26 +6,20 @@ use std::time::{Duration, Instant};
 use crate::i18n::{Language, t, tf};
 use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, CornerRadius, Key, Modifiers, RichText, Ui};
-use ql_raster::Media;
 use ql_raster::job::Resolution;
 use ql_raster::label::{Length, Run, TextLabel, Typeface};
+use ql_raster::{Brand, Media};
 
-use crate::printer::{Link, Outcome, State};
+use crate::printer::{Link, Outcome, State, Status};
 use crate::settings::{self, Cut, Layout, Settings};
 use crate::{markdown, numbering, resident, style};
 
 /// Tape assumed for the preview while no printer reports one.
 const DEFAULT_MEDIA: &str = "62";
 
-/// Dots per millimetre at 300 dpi.
-const DOTS_PER_MM: f32 = 300.0 / 25.4;
-
 /// How long a success message shows before it fades (in [`MESSAGE_FADE`]).
 const MESSAGE_SHOWN: Duration = Duration::from_secs(5);
 const MESSAGE_FADE: Duration = Duration::from_millis(600);
-
-/// Feed before and after a label on continuous tape, in dots.
-const FEED_DOTS: u32 = 35;
 
 /// The length limits offered for continuous tape: times the tape's width; 0: none.
 const LENGTHS: [u8; 4] = [0, 1, 2, 3];
@@ -73,8 +67,8 @@ struct App {
     resident_error: Option<String>,
     /// The printer search running, and its outcome: the networks searched and what answered.
     search: Option<std::sync::mpsc::Receiver<Vec<Found>>>,
-    /// USB printers plugged in, and when that was looked at.
-    usb_found: Option<(Instant, Vec<String>)>,
+    /// USB printers plugged in (address, brand), and when that was looked at.
+    usb_found: Option<(Instant, Vec<(String, Brand)>)>,
     searched: Option<(Vec<String>, Vec<Found>)>,
     close_at: Option<Instant>,
     focused: bool,
@@ -185,9 +179,9 @@ impl App {
             if self.chosen.is_none() && self.tried.contains(&index) {
                 return None;
             }
-            self.printers[index]
-                .state()
-                .ready_media()
+            let link = &self.printers[index];
+            link.state()
+                .ready_media(&self.settings, &link.host)
                 .map(|media| (index, media))
         };
         match self.chosen {
@@ -540,7 +534,11 @@ impl App {
         // die-cut label's edge), in dots; the tape runs left to right along it, else down.
         let continuous = media.is_continuous();
         let edge = f32::from(media.left_pins.min(media.right_pins)).max(12.0);
-        let feed = if continuous { FEED_DOTS as f32 } else { 18.0 };
+        let feed = if continuous {
+            f32::from(media.feed_dots())
+        } else {
+            18.0
+        };
         let along_tape = run == Run::AlongTape;
         let (print_along, print_across) = if along_tape { (w, h) } else { (h, w) };
         let across = print_across + 2.0 * edge;
@@ -642,7 +640,10 @@ impl App {
         let length_mm = if continuous {
             (label.is_empty() && length == Length::Free)
                 .then_some(())
-                .map_or_else(|| Some((along / DOTS_PER_MM).round()), |()| None)
+                .map_or_else(
+                    || Some((along / media.dpi().dots_per_mm()).round()),
+                    |()| None,
+                )
         } else {
             Some(f32::from(media.length_mm))
         };
@@ -920,6 +921,10 @@ impl App {
                 ui.add_space(12.0);
             }
 
+            // A Zebra has no cutter: its labels are torn off.
+            if !media.has_cutter() {
+                return;
+            }
             for (cut, name, hint) in [
                 (Cut::Off, t("off"), t("Don't cut: tear off by hand")),
                 (Cut::Batch, t("batch"), t("Cut once, after the last label")),
@@ -963,7 +968,7 @@ impl App {
             .or(self.chosen.filter(|&index| index < self.printers.len()))
             .unwrap_or(0);
         let link = &self.printers[shown];
-        let (text, dot) = describe(&link.host, &link.state(), c);
+        let (text, dot) = describe(&link.host, &link.state(), &self.settings, c);
         if self.printers.len() == 1 {
             style::chip(ui, &text, target.is_some(), Some(dot));
             return;
@@ -984,7 +989,7 @@ impl App {
             ui.separator();
             for index in 0..self.printers.len() {
                 let link = &self.printers[index];
-                let (text, dot) = describe(&link.host, &link.state(), c);
+                let (text, dot) = describe(&link.host, &link.state(), &self.settings, c);
                 let picked = self.chosen == Some(index);
                 let row = ui
                     .horizontal(|ui| {
@@ -1082,7 +1087,7 @@ impl App {
                 });
                 ui.label(
                     RichText::new(t(
-                        "Brother QL printers on the network (by address) or on USB. A label goes to the first that is ready with tape in; click one below the label to pick it.",
+                        "Brother QL printers on the network (by address) or on USB, Zebra printers on USB. A label goes to the first that is ready with tape in; click one below the label to pick it.",
                     ))
                     .font(style::regular(14.0))
                     .color(c.muted),
@@ -1091,7 +1096,16 @@ impl App {
 
                 let mut remove = None;
                 for (index, link) in self.printers.iter().enumerate() {
-                    let (text, dot) = describe(&link.host, &link.state(), c);
+                    let state = link.state();
+                    let (text, dot) = describe(&link.host, &state, &self.settings, c);
+                    // A Zebra: the label length it measured (it can't tell the width).
+                    let zebra = match &state {
+                        State::Online {
+                            status: Status::Zebra(status),
+                            ..
+                        } => Some(status.label_length),
+                        _ => None,
+                    };
                     ui.horizontal(|ui| {
                         let (spot, _) =
                             ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
@@ -1111,6 +1125,12 @@ impl App {
                                 .clicked()
                             {
                                 remove = Some(index);
+                            }
+                            if let Some(measured) = zebra {
+                                if zebra_labels(ui, &mut self.settings, &link.host, measured) {
+                                    changed = true;
+                                }
+                                return;
                             }
                             let options = self
                                 .settings
@@ -1204,8 +1224,8 @@ impl App {
         }
     }
 
-    /// Brother printers plugged in on USB and not added yet, each with Add (looked for every few
-    /// seconds while the card is open); whether one was added.
+    /// Brother and Zebra printers plugged in on USB and not added yet, each with Add (looked
+    /// for every few seconds while the card is open); whether one was added.
     fn usb_section(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
         let c = style::palette(ui.ctx());
         let stale = self
@@ -1213,22 +1233,26 @@ impl App {
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3));
         if stale {
-            let found = ql_raster::usb::find()
+            let found = ql_raster::usb::find_all()
                 .into_iter()
-                .map(|printer| printer.address)
+                .map(|printer| (printer.address, printer.brand))
                 .collect();
             self.usb_found = Some((Instant::now(), found));
             ctx.request_repaint_after(Duration::from_secs(3));
         }
         let mut add = None;
-        for address in self.usb_found.iter().flat_map(|(_, found)| found) {
+        for (address, brand) in self.usb_found.iter().flat_map(|(_, found)| found) {
             if self.settings.printers.contains(address) {
                 continue;
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(address).font(style::medium(16.0)));
+                let what = match brand {
+                    Brand::Brother => t("Brother QL on USB"),
+                    Brand::Zebra => t("Zebra on USB"),
+                };
                 ui.label(
-                    RichText::new(t("Brother QL on USB"))
+                    RichText::new(what)
                         .font(style::regular(14.0))
                         .color(c.muted),
                 );
@@ -1277,20 +1301,23 @@ impl App {
             let text = if searching {
                 t("Searching…")
             } else {
-                t("Search the network")
+                t("Search for printers")
             };
             if ui
                 .add_enabled(!searching, egui::Button::new(text))
-                .on_hover_text(t("Looks for Brother QL printers on USB and asks every address of this network (and of the printers set) for its model, about 2 seconds"))
+                .on_hover_text(t("Looks for Brother QL and Zebra printers on USB and asks every address of this network (and of the printers set) for its model, about 2 seconds"))
                 .clicked()
             {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let ctx = ctx.clone();
                 let known = known.clone();
                 std::thread::spawn(move || {
-                    let mut found: Vec<Found> = ql_raster::usb::find()
+                    let mut found: Vec<Found> = ql_raster::usb::find_all()
                         .into_iter()
                         .map(|printer| {
+                            if printer.brand == Brand::Zebra {
+                                return (printer.address, "Zebra · USB".to_owned());
+                            }
                             // Not over USB when it answers on the network.
                             let model = crate::printer::network_status(&printer.address)
                                 .map_or_else(
@@ -1328,7 +1355,7 @@ impl App {
             if found.is_empty() {
                 ui.label(
                     RichText::new(tf(
-                        "No Brother QL printer on USB or answering on {networks}",
+                        "No Brother QL or Zebra printer on USB, no Brother QL answering on {networks}",
                         &[("networks", &networks.join(", "))],
                     ))
                     .font(style::regular(14.0))
@@ -1469,7 +1496,8 @@ pub(crate) fn shape(media: &Media, layout: Layout) -> (Length, Run) {
             // The cut label `times` the tape's width long, feed included.
             times => {
                 let mm = f32::from(media.width_mm) * f32::from(times);
-                Length::AtMost(((mm * DOTS_PER_MM) as u32).saturating_sub(2 * FEED_DOTS))
+                let dots = (mm * media.dpi().dots_per_mm()) as u32;
+                Length::AtMost(dots.saturating_sub(2 * u32::from(media.feed_dots())))
             }
         }
     } else {
@@ -1550,8 +1578,48 @@ fn dimension(
     }
 }
 
+/// The labels a Zebra has, to pick (it can't tell): the standard sizes, those as long as it
+/// measured (`measured` dots) marked; whether one was picked.
+fn zebra_labels(ui: &mut Ui, settings: &mut Settings, host: &str, measured: u32) -> bool {
+    let current = settings.zebra_media(host, measured);
+    let fits = Media::zebra_measured(measured);
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(("zebra_labels", host))
+        .selected_text(current.to_string())
+        .show_ui(ui, |ui| {
+            for media in Media::of(Brand::Zebra) {
+                let text = if fits.contains(&media) {
+                    tf("{size} (measured length)", &[("size", media)])
+                } else {
+                    media.to_string()
+                };
+                if ui.selectable_label(media == current, text).clicked() {
+                    picked = Some(media);
+                }
+            }
+        })
+        .response
+        .on_hover_text(t(
+            "The labels loaded: a Zebra can't tell which, only how long they are",
+        ));
+    let Some(media) = picked else {
+        return false;
+    };
+    settings
+        .printer_options
+        .entry(host.to_owned())
+        .or_default()
+        .label_size = media.id.to_owned();
+    true
+}
+
 /// A printer's chip text and status dot.
-fn describe(host: &str, state: &State, c: &style::Palette) -> (String, Color32) {
+fn describe(
+    host: &str,
+    state: &State,
+    settings: &Settings,
+    c: &style::Palette,
+) -> (String, Color32) {
     match state {
         State::Online {
             status,
@@ -1566,9 +1634,9 @@ fn describe(host: &str, state: &State, c: &style::Palette) -> (String, Color32) 
                     Some(name) => format!("{name} · {}", model.trim_start_matches("Brother ")),
                     None => model.to_owned(),
                 };
-                format!("{printer} · {}", status.media_description())
+                format!("{printer} · {}", status.media_description(settings, host))
             },
-            if state.ready_media().is_some() {
+            if state.ready_media(settings, host).is_some() {
                 c.accent
             } else {
                 c.alarm

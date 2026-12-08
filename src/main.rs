@@ -1,4 +1,5 @@
-//! Quick label: type a few lines, Ctrl+Enter prints them on a Brother QL label printer.
+//! Quick label: type a few lines, Ctrl+Enter prints them on a Brother QL (or Zebra) label
+//! printer.
 //!
 //! How to use: start `quicklabel` (`install.ps1` puts it in the Start menu; Settings: resident
 //! mode puts it under Ctrl+Alt+L). Type; Enter starts a new line; `**bold**`, `*italic*`; Ctrl+D inserts the date,

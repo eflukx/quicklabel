@@ -1,5 +1,7 @@
 //! One printer, on the network or on USB (`usb:<serial>`): its status every few seconds, and
-//! print jobs, on a thread of its own.
+//! print jobs, on a thread of its own. A Brother QL, or a Zebra on USB ([`Status`]): a Zebra
+//! doesn't say which labels it has, they are set per printer
+//! ([`Settings::zebra_media`]).
 //!
 //! Around a print no link asks for a status: every request over USB keeps the printer with
 //! USB until USB is quiet for a few seconds, and meanwhile network jobs wait in it (one
@@ -21,8 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::i18n::tf;
+use crate::settings::Settings;
 use ql_raster::label::Bitmap;
-use ql_raster::{Media, Status, job, net, raster, usb};
+use ql_raster::zebra::{self, HostStatus};
+use ql_raster::{Brand, Media, PrinterError, job, net, raster, usb};
 
 /// How often the status is asked.
 const POLL: Duration = Duration::from_secs(3);
@@ -86,6 +90,88 @@ fn print_time(
     Duration::from_secs_f32(2.0 + pages.len() as f32 + lines as f32 / lines_per_mm / MM_PER_SECOND)
 }
 
+/// What a printer says about itself.
+#[derive(Debug, Clone)]
+pub enum Status {
+    /// A Brother QL's status: model, errors, the tape loaded.
+    Brother(ql_raster::Status),
+    /// A Zebra's host status: problems, labels waiting, the label length it measured.
+    Zebra(HostStatus),
+}
+
+impl Status {
+    /// Whether it can print now.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Brother(status) => status.is_ready(),
+            Self::Zebra(status) => status.problems().is_empty(),
+        }
+    }
+
+    /// What keeps it from printing.
+    #[must_use]
+    pub fn problems(&self) -> Vec<&'static str> {
+        match self {
+            Self::Brother(status) => status.error_names(),
+            Self::Zebra(status) => status.problems(),
+        }
+    }
+
+    /// Its model: `Brother QL-710W`, or `Zebra`.
+    #[must_use]
+    pub fn model(&self) -> String {
+        match self {
+            Self::Brother(status) => format!("Brother {}", status.model),
+            Self::Zebra(_) => "Zebra".to_owned(),
+        }
+    }
+
+    /// Whether it prints 600 dpi along the tape (a Brother model that has it).
+    #[must_use]
+    pub fn high_resolution(&self) -> bool {
+        matches!(self, Self::Brother(status) if status.model.high_resolution())
+    }
+
+    /// The tape or labels loaded: a Brother's as it reports, a Zebra's as set for `host`.
+    #[must_use]
+    pub fn media(&self, settings: &Settings, host: &str) -> Option<&'static Media> {
+        match self {
+            Self::Brother(status) => status.loaded_media(),
+            Self::Zebra(status) => Some(settings.zebra_media(host, status.label_length)),
+        }
+    }
+
+    /// Whether it has `media` loaded (a Zebra: any of its labels, it can't tell).
+    #[must_use]
+    pub fn has_media(&self, media: &Media) -> bool {
+        match self {
+            Self::Brother(status) => media.brand == Brand::Brother && status.has_media(media),
+            Self::Zebra(_) => media.brand == Brand::Zebra,
+        }
+    }
+
+    /// The tape loaded, in words; a Zebra's as set for `host`.
+    #[must_use]
+    pub fn media_description(&self, settings: &Settings, host: &str) -> String {
+        match self {
+            Self::Brother(status) => status.media_description(),
+            Self::Zebra(_) => self
+                .media(settings, host)
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The status of the USB printer at `address`, as its brand says it.
+pub fn query_usb(address: &str) -> Result<Status, PrinterError> {
+    match usb::brand(address) {
+        Some(Brand::Zebra) => usb::zebra_status(address).map(Status::Zebra),
+        _ => usb::query_status(address).map(Status::Brother),
+    }
+}
+
 /// What is known about a printer.
 #[derive(Debug, Clone)]
 pub enum State {
@@ -95,7 +181,7 @@ pub enum State {
     Online {
         /// Its status (tape, errors).
         status: Status,
-        /// Its model (`Brother QL-710W`), when it says.
+        /// Its model (`Brother QL-710W`, `Zebra`), when it says.
         model: Option<String>,
         /// Its own name (SNMP `sysName`), when it has one.
         name: Option<String>,
@@ -105,11 +191,11 @@ pub enum State {
 }
 
 impl State {
-    /// The tape loaded, when the printer is ready to print.
+    /// The tape loaded, when the printer at `host` is ready to print.
     #[must_use]
-    pub fn ready_media(&self) -> Option<&'static Media> {
+    pub fn ready_media(&self, settings: &Settings, host: &str) -> Option<&'static Media> {
         match self {
-            Self::Online { status, .. } if status.is_ready() => status.loaded_media(),
+            Self::Online { status, .. } if status.is_ready() => status.media(settings, host),
             _ => None,
         }
     }
@@ -187,7 +273,7 @@ impl Link {
     /// Whether its model prints in high resolution (as far as known now).
     #[must_use]
     pub fn has_high_resolution(&self) -> bool {
-        matches!(self.state(), State::Online { status, .. } if status.model.high_resolution())
+        matches!(self.state(), State::Online { status, .. } if status.high_resolution())
     }
 
     /// How the jobs since the last call ended.
@@ -197,11 +283,11 @@ impl Link {
 }
 
 /// The network printers that answer: address, serial and latest status.
-static ON_THE_NETWORK: Mutex<Vec<(String, String, Status)>> = Mutex::new(Vec::new());
+static ON_THE_NETWORK: Mutex<Vec<(String, String, ql_raster::Status)>> = Mutex::new(Vec::new());
 
 /// The latest network status of USB printer `address`, when it answers on the network too.
 #[must_use]
-pub fn network_status(address: &str) -> Option<Status> {
+pub fn network_status(address: &str) -> Option<ql_raster::Status> {
     ON_THE_NETWORK
         .lock()
         .ok()?
@@ -210,7 +296,7 @@ pub fn network_status(address: &str) -> Option<Status> {
 }
 
 /// Notes network printer `host`'s status (`None`: it doesn't answer); its serial is asked once.
-fn note_network(host: &str, status: Option<&Status>) {
+fn note_network(host: &str, status: Option<&ql_raster::Status>) {
     let Ok(mut known) = ON_THE_NETWORK.lock() else {
         return;
     };
@@ -240,7 +326,7 @@ fn poll_state(host: &str) -> State {
         return State::Online {
             model: Some(format!("Brother {}", status.model)),
             name: Some("USB".to_owned()),
-            status,
+            status: Status::Brother(status),
         };
     }
     read_state(host)
@@ -257,7 +343,7 @@ fn read_state(host: &str) -> State {
         Ok(status) => {
             note_network(host, Some(&status));
             State::Online {
-                status,
+                status: Status::Brother(status),
                 model: net::query_model_name(host).ok(),
                 name: net::query_name(host).ok().flatten(),
             }
@@ -274,9 +360,9 @@ fn read_usb_state(host: &str) -> State {
     if !usb::is_present(host) {
         return State::Offline;
     }
-    match usb::query_status(host) {
+    match query_usb(host) {
         Ok(status) => State::Online {
-            model: Some(format!("Brother {}", status.model)),
+            model: Some(status.model()),
             name: Some("USB".to_owned()),
             status,
         },
@@ -338,7 +424,23 @@ fn worker(
         // The tape right before printing, not from a status seconds ago.
         let fresh = read_state(host);
         let sent = match &fresh {
-            State::Online { status, .. } if status.has_media(media) && status.is_ready() => {
+            State::Online { status, .. }
+                if status.has_media(media) && status.is_ready() && media.brand == Brand::Zebra =>
+            {
+                // Over USB it returns once printed; on the network it isn't polled (no status).
+                let bytes = zebra::pages_bytes(&labels, &zebra::Settings::default());
+                if on_usb {
+                    usb::send_job(host, &bytes)
+                } else {
+                    net::send_job(host, &bytes)
+                }
+                .map(|()| Duration::ZERO)
+                .map_err(|error| Outcome::Failed(error.to_string()))
+            }
+            State::Online {
+                status: Status::Brother(status),
+                ..
+            } if status.has_media(media) && status.is_ready() => {
                 labels
                     .iter()
                     .map(|bitmap| raster::raster_lines_at(bitmap, media, resolution))
@@ -367,14 +469,14 @@ fn worker(
             }
             State::Online { status, .. } if !status.is_ready() => Err(Outcome::NotSent(tf(
                 "{host} reports {errors}",
-                &[
-                    ("host", &host),
-                    ("errors", &status.error_names().join(", ")),
-                ],
+                &[("host", &host), ("errors", &status.problems().join(", "))],
             ))),
             State::Online { status, .. } => Err(Outcome::NotSent(tf(
                 "{host} now has {tape} loaded",
-                &[("host", &host), ("tape", &status.media_description())],
+                &[
+                    ("host", &host),
+                    ("tape", &status.media_description(&Settings::load(), host)),
+                ],
             ))),
             _ => Err(Outcome::NotSent(tf(
                 "{host} doesn't answer",

@@ -18,8 +18,9 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use ql_raster::job::{self, Resolution};
 use ql_raster::label::Typeface;
-use ql_raster::{Media, Status, net, raster, usb};
+use ql_raster::{Brand, Media, net, raster, usb, zebra};
 
+use crate::printer::{Status, query_usb};
 use crate::settings::{Cut, Layout, Settings};
 use crate::{app, numbering};
 
@@ -38,7 +39,7 @@ Text: every argument is a line; \\n in an argument starts a new line too. **bold
 Options not given come from Quick label's settings (the layout kept for the loaded tape).
 Exit code: 0 printed, 1 not printed, 2 wrong options.";
 
-/// Quick label: type a few lines, print them on a Brother QL label printer.
+/// Quick label: type a few lines, print them on a Brother QL or Zebra label printer.
 ///
 /// Without a text the window opens; with a text (or --list-printers) it prints from the
 /// command line, without the window.
@@ -271,10 +272,11 @@ fn ask_printers(addresses: &[String]) -> Vec<Answer> {
             continue;
         }
         let status = net::query_status(address).map_err(|error| error.to_string());
+        let status_brother = status.clone();
         let mut printer = net::query_model_name(address)
             .map(|model| model.trim_start_matches("Brother ").to_owned())
             .unwrap_or_default();
-        if let Ok(status) = &status {
+        if let Ok(status) = &status_brother {
             if let Ok(Some(name)) = net::query_name(address) {
                 printer = format!("{name} · {printer}");
             }
@@ -284,7 +286,7 @@ fn ask_printers(addresses: &[String]) -> Vec<Answer> {
         }
         answers[index] = Some(Answer {
             address: address.clone(),
-            status,
+            status: status.map(Status::Brother),
             printer,
             same_as: None,
         });
@@ -299,15 +301,12 @@ fn ask_printers(addresses: &[String]) -> Vec<Answer> {
         let (status, same_as) = match twin {
             // Unplugged, whatever the network says (Windows knows, the printer isn't asked).
             _ if !usb::is_present(address) => (Err("not plugged in".to_owned()), None),
-            Some((network, _, status)) => (Ok(status.clone()), Some(*network)),
-            None => (
-                usb::query_status(address).map_err(|error| error.to_string()),
-                None,
-            ),
+            Some((network, _, status)) => (Ok(Status::Brother(status.clone())), Some(*network)),
+            None => (query_usb(address).map_err(|error| error.to_string()), None),
         };
         let printer = status
             .as_ref()
-            .map(|status| format!("{} · USB", status.model))
+            .map(|status| format!("{} · USB", status.model().trim_start_matches("Brother ")))
             .unwrap_or_else(|_| "USB".to_owned());
         answers[index] = Some(Answer {
             address: address.clone(),
@@ -322,7 +321,7 @@ fn ask_printers(addresses: &[String]) -> Vec<Answer> {
 fn status_words(status: &Result<Status, String>) -> String {
     match status {
         Ok(status) if status.is_ready() => "ready".to_owned(),
-        Ok(status) => status.error_names().join(", "),
+        Ok(status) => status.problems().join(", "),
         Err(error) => format!("doesn't answer ({error})"),
     }
 }
@@ -347,7 +346,7 @@ fn list_printers(search: bool) {
         let tape = answer
             .status
             .as_ref()
-            .map(Status::media_description)
+            .map(|status| status.media_description(&settings, &answer.address))
             .unwrap_or_default();
         let same = answer
             .same_as
@@ -383,9 +382,13 @@ fn list_printers(search: bool) {
             found += 1;
         }
     }
-    for printer in usb::find() {
+    for printer in usb::find_all() {
         if !settings.printers.contains(&printer.address) {
-            println!("    {}  Brother QL on USB", printer.address);
+            let what = match printer.brand {
+                Brand::Brother => "Brother QL",
+                Brand::Zebra => "Zebra",
+            };
+            println!("    {}  {what} on USB", printer.address);
             found += 1;
         }
     }
@@ -507,7 +510,7 @@ fn print(args: &Args) -> Result<String, String> {
     };
     let media = match &target {
         Some((address, status)) => status
-            .loaded_media()
+            .media(&settings, address)
             .ok_or_else(|| format!("{address}: no known tape loaded"))?,
         None => Media::by_id("62").expect("62 mm is in the media table"),
     };
@@ -515,9 +518,9 @@ fn print(args: &Args) -> Result<String, String> {
     let (length, run) = app::shape(media, layout);
     let high = match (args.hq, args.no_hq, &target) {
         (_, true, _) => false,
-        (true, _, Some((_, status))) => status.model.high_resolution(),
+        (true, _, Some((_, status))) => status.high_resolution(),
         (_, _, Some((address, status))) => {
-            settings.printer(address).high_resolution && status.model.high_resolution()
+            settings.printer(address).high_resolution && status.high_resolution()
         }
         (_, _, None) => false,
     };
@@ -559,18 +562,23 @@ fn print(args: &Args) -> Result<String, String> {
     }
 
     let (address, status) = target.expect("chosen when printing");
-    let pages = labels
-        .iter()
-        .map(|bitmap| raster::raster_lines_at(bitmap, media, resolution))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    let pages: Vec<&[_]> = pages.iter().map(Vec::as_slice).collect();
-    let compression = if status.model.compression() {
-        job::Compression::Tiff
-    } else {
-        job::Compression::None
+    let bytes = match &status {
+        Status::Zebra(_) => zebra::pages_bytes(&labels, &zebra::Settings::default()),
+        Status::Brother(brother) => {
+            let pages = labels
+                .iter()
+                .map(|bitmap| raster::raster_lines_at(bitmap, media, resolution))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            let pages: Vec<&[_]> = pages.iter().map(Vec::as_slice).collect();
+            let compression = if brother.model.compression() {
+                job::Compression::Tiff
+            } else {
+                job::Compression::None
+            };
+            job::pages_bytes(&pages, media, layout.cut.job(), resolution, compression)
+        }
     };
-    let bytes = job::pages_bytes(&pages, media, layout.cut.job(), resolution, compression);
     // QUICKLABEL_JOB: the job's bytes to a file instead of the printer.
     if let Some(path) = std::env::var_os("QUICKLABEL_JOB") {
         std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
@@ -592,7 +600,7 @@ fn print(args: &Args) -> Result<String, String> {
     let hq = if high { ", HQ" } else { "" };
     Ok(format!(
         "{copies} on {address} ({}): {media}{hq}",
-        status.model
+        status.model().trim_start_matches("Brother ")
     ))
 }
 
