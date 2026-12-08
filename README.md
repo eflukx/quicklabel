@@ -47,8 +47,9 @@ Brother driver: Windows' own "USB Printing Support" does it (not WinUSB/libusb f
 
 Zebra printers on USB work too (tested: GK420t, 203 dpi), next to Zebra's own driver. A Zebra
 can't tell which labels are loaded, only how long they are: pick the size in Settings, from the
-standard ones (38 × 19, 57 × 19 mm, …); those as long as the printer measured are marked. A
-Zebra has no cutter, so there are no cut options for it.
+standard ones (38 × 19, 57 × 19 mm, …); those as long as the printer measured are marked. Speed
+and darkness are set there too (or left as set on the printer). A Zebra has no cutter, so there
+are no cut options for it.
 
 ## Using it
 
@@ -66,6 +67,9 @@ Zebra has no cutter, so there are no cut options for it.
 - **Length** (continuous tape): at most 1×, 2× (default) or 3× the tape's width, or free; the
   text shrinks to fit. Die-cut labels have their own size.
 - **Cut** after each label, once after the batch, or off.
+- **Text size:** the slider between the small and the large A, on the right above the label: to
+  the right the text grows, the margin around it shrinks. Double-click it for the automatic margin (6 % of
+  the width). Kept per tape size.
 - **Numbering:** `{n}` is the label's number from 1, `{n+12}` adds 12 (13, 14, …), `{n+007}`
   keeps the zeros (008, …). All labels go as one job.
 - **Typeface:** Barlow (narrow, the default), Roboto or Source Serif 4, for the whole label.
@@ -100,7 +104,7 @@ quicklabel --list-printers                       :: the printers and their numbe
 ```
 
 - Every argument is a line. The options are the window's chips (`--sideways`, `--fill-lines`,
-  `--cut each|batch|off`, `--length free|1|2|3`), `-n` labels, `--font barlow|roboto|serif`,
+  `--cut each|batch|off`, `--length free|1|2|3`, `--margin 1.5|auto`), `-n` labels, `--font barlow|roboto|serif`,
   `--hq` / `--no-hq`; each `--x` has a `--no-x`. What isn't given comes from the settings; the
   command line changes none.
 - `-p` takes a number from `--list-printers` or an address (`192.168.1.57`,

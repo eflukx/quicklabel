@@ -6,12 +6,13 @@ Zebra) label printer (Ctrl+Enter), from a hotkey or the command line. Rust, egui
 
 - Windows is the production platform: develop on WSL, cross-compile with
   `--target x86_64-pc-windows-gnu`, test the `.exe` (with `quicklabel.com` and `install.ps1`).
-- Printing and label drawing live in ql-raster (git dependency, branch `v0.2`; a local working
+- Printing and label drawing live in ql-raster (git dependency, branch `main`; a local working
   copy can be patched in with an uncommitted `.cargo/config.toml`, never commit the `Cargo.lock`
   that gives). Generic printing code goes there, not here. Never depend on ChopShop
   (iotta-internal).
-- Map: `src/app.rs` window, `src/cli.rs` command line, `src/printer.rs` the print worker and
-  polling, `src/resident.rs` background process and hotkey, `src/i18n/` texts, `i18n/nl.toml`
+- Map: `src/app.rs` window, `src/cli.rs` command line, `src/printer.rs` printers through
+  ql-raster's `monitor` (a Zebra's labels from the settings, problems in words),
+  `src/resident.rs` background process and hotkey, `src/i18n/` texts, `i18n/nl.toml`
   Dutch, `src/bin/quicklabel-console.rs` the `.com` launcher, `install.ps1`.
 - GUI texts English in the code, `t("…")` / `tf("…", &[…])`; Dutch in `i18n/nl.toml`; the test
   `every_text_has_a_dutch_one` fails for a missing one.

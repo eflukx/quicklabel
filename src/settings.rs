@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ql_raster::{Brand, Media};
+use ql_raster::{Brand, JobOptions, Media};
 use serde::{Deserialize, Serialize};
 
 /// The settings.
@@ -45,6 +45,8 @@ pub struct Layout {
     pub cut: Cut,
     /// Every line as large as fills the width, each its own size.
     pub fill_lines: bool,
+    /// The margin around the text, in tenths of a mm; none: automatic (6 % of the width).
+    pub margin: Option<u8>,
 }
 
 /// How one printer prints.
@@ -56,6 +58,13 @@ pub struct PrinterOptions {
     /// A Zebra's labels, as a media id (`z57x19`): it can't tell. Empty: the first standard
     /// size as long as it measured.
     pub label_size: String,
+    /// A Zebra's darkness, 0–30; none: as the printer is set.
+    pub darkness: Option<u8>,
+    /// A Zebra's print speed in inches per second; none: as the printer is set.
+    pub speed: Option<u8>,
+    /// What it was called when it last answered (`LabelPrinter_2 · QL-710W`), to show while it
+    /// doesn't; empty: never answered.
+    pub known_as: String,
 }
 
 impl Default for PrinterOptions {
@@ -63,6 +72,9 @@ impl Default for PrinterOptions {
         Self {
             high_resolution: true,
             label_size: String::new(),
+            darkness: None,
+            speed: None,
+            known_as: String::new(),
         }
     }
 }
@@ -92,6 +104,15 @@ impl Cut {
     }
 }
 
+impl Layout {
+    /// The margin set, in dots on `media`; `None`: automatic.
+    #[must_use]
+    pub fn margin_dots(&self, media: &ql_raster::Media) -> Option<u32> {
+        self.margin
+            .map(|tenths| media.dpi().mm_to_dots(f32::from(tenths) / 10.0))
+    }
+}
+
 impl Default for Layout {
     fn default() -> Self {
         Self {
@@ -99,6 +120,7 @@ impl Default for Layout {
             length: 2,
             cut: Cut::Each,
             fill_lines: false,
+            margin: None,
         }
     }
 }
@@ -108,6 +130,37 @@ impl Settings {
     #[must_use]
     pub fn printer(&self, host: &str) -> PrinterOptions {
         self.printer_options.get(host).cloned().unwrap_or_default()
+    }
+
+    /// The printer at `host` by the name it had when it last answered, else `host`.
+    #[must_use]
+    pub fn known_as(&self, host: &str) -> String {
+        self.printer_options
+            .get(host)
+            .map(|options| options.known_as.clone())
+            .filter(|known| !known.is_empty())
+            .unwrap_or_else(|| host.to_owned())
+    }
+
+    /// How a job prints on the printer at `host`: cut and resolution as given, a Zebra's
+    /// darkness and speed as set for it.
+    #[must_use]
+    pub fn job_options(
+        &self,
+        host: &str,
+        cut: ql_raster::job::Cut,
+        resolution: ql_raster::media::Resolution,
+    ) -> JobOptions {
+        let options = self.printer(host);
+        JobOptions {
+            cut,
+            resolution,
+            zebra: ql_raster::zebra::Settings {
+                darkness: options.darkness,
+                speed: options.speed,
+                ..Default::default()
+            },
+        }
     }
 
     /// The labels of the Zebra at `host`: as set, else the first standard size as long as

@@ -10,9 +10,10 @@ use ql_raster::job::Resolution;
 use ql_raster::label::{Length, Run, TextLabel, Typeface};
 use ql_raster::{Brand, Media};
 
-use crate::printer::{Link, Outcome, State, Status};
+use crate::printer::{Link, Outcome, State};
 use crate::settings::{self, Cut, Layout, Settings};
 use crate::{markdown, numbering, resident, style};
+use ql_raster::PrinterStatus;
 
 /// Tape assumed for the preview while no printer reports one.
 const DEFAULT_MEDIA: &str = "62";
@@ -92,7 +93,7 @@ pub fn run(
     let viewport = egui::ViewportBuilder::default()
         .with_title("Quick label")
         .with_icon(std::sync::Arc::new(style::window_icon()))
-        .with_inner_size([680.0, 600.0])
+        .with_inner_size([760.0, 600.0])
         .with_min_inner_size([620.0, 440.0]);
     let native = eframe::NativeOptions {
         viewport,
@@ -180,8 +181,7 @@ impl App {
                 return None;
             }
             let link = &self.printers[index];
-            link.state()
-                .ready_media(&self.settings, &link.host)
+            crate::printer::ready_media(&link.state(), &self.settings, &link.host)
                 .map(|media| (index, media))
         };
         match self.chosen {
@@ -229,6 +229,7 @@ impl App {
         let (length, run) = shape(media, layout);
         let label = TextLabel::new(&numbering::fill(&self.text, index))
             .fill_lines(layout.fill_lines)
+            .margin(layout.margin_dots(media))
             .typeface(self.settings.typeface());
         let across = u32::from(media.print_pins);
         match resolution {
@@ -302,7 +303,10 @@ impl App {
         let resolution = self.resolution(index);
         let labels = self.render_all(media, resolution);
         let cut = self.layout(media).cut.job();
-        self.printers[index].print(labels, media, cut, resolution);
+        let options = self
+            .settings
+            .job_options(&self.printers[index].host, cut, resolution);
+        self.printers[index].print(labels, media, options);
         self.printing = true;
         self.message = None;
     }
@@ -499,6 +503,7 @@ impl App {
         let typeface = self.settings.typeface();
         let label = TextLabel::new(&numbering::fill(&self.text, 0))
             .fill_lines(layout.fill_lines)
+            .margin(layout.margin_dots(media))
             .typeface(typeface);
         let (length, run) = shape(media, layout);
         let key = format!("{}|{layout:?}|{typeface:?}|{}", media.id, self.text);
@@ -528,7 +533,7 @@ impl App {
         ui.allocate_rect(tray, egui::Sense::hover());
         let painter = ui.painter_at(tray);
         painter.rect_filled(tray, CornerRadius::same(12), c.tray);
-        self.layout_bar(ui, tray, media, layout);
+        let own_row = self.layout_bar(ui, tray, media, layout);
 
         // The paper: the print area plus the tape's unprinted edges and the feed (or the
         // die-cut label's edge), in dots; the tape runs left to right along it, else down.
@@ -562,8 +567,9 @@ impl App {
         // As large as the tray allows, but never a dot larger than a screen pixel.
         let pixels_per_point = ui.ctx().pixels_per_point();
         let room = tray.shrink(14.0);
-        // Under the layout bar, with some air.
-        let room = egui::Rect::from_min_max(room.min + egui::vec2(0.0, 46.0), room.max);
+        // Under the layout bar (and the text size's row), with some air.
+        let below_bar = if own_row { 74.0 } else { 46.0 };
+        let room = egui::Rect::from_min_max(room.min + egui::vec2(0.0, below_bar), room.max);
         let scale = ((room.width() - 2.0 * beside) / paper_dots.x)
             .min((room.height() - below) / paper_dots.y)
             .min(1.0 / pixels_per_point);
@@ -674,6 +680,25 @@ impl App {
                 c.tray,
             );
         }
+
+        // The resolution it prints at, subtly in the tray's corner: the head's dots per inch,
+        // and along the tape when a QL prints in HQ (600). Under the pill, if that is wide.
+        let dpi = media.dpi().0.round();
+        let high = self
+            .target()
+            .is_some_and(|(index, _)| self.resolution(index) == Resolution::High);
+        let resolution = if high {
+            format!("{dpi} × 600 dpi")
+        } else {
+            format!("{dpi} dpi")
+        };
+        painter.text(
+            tray.right_bottom() - egui::vec2(14.0, 10.0),
+            egui::Align2::RIGHT_BOTTOM,
+            resolution,
+            style::regular(12.5),
+            c.muted,
+        );
 
         // The outcome, as a pill at the tray's foot; a success fades after a few seconds.
         let opacity = self.message_opacity(ui.ctx());
@@ -850,44 +875,65 @@ impl App {
         }
     }
 
-    /// Over the tray: lengthwise or sideways, the cut, and for continuous tape the longest
-    /// label.
-    fn layout_bar(&mut self, ui: &mut Ui, tray: egui::Rect, media: &'static Media, layout: Layout) {
+    /// The layout chips over the preview: direction, fill lines and the text size (the
+    /// margin) on the left, length and cut on the right. Whether the text size went on a row
+    /// of its own under them (a narrow window).
+    fn layout_bar(
+        &mut self,
+        ui: &mut Ui,
+        tray: egui::Rect,
+        media: &'static Media,
+        layout: Layout,
+    ) -> bool {
         let c = style::palette(ui.ctx());
         let bar = egui::Rect::from_min_size(
             tray.min + egui::vec2(14.0, 12.0),
             egui::vec2(tray.width() - 28.0, 26.0),
         );
-        let mut bar_ui = ui.new_child(
+        let mut changed = layout;
+        let mut own_row = false;
+
+        let left_edge = {
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let ui = &mut left_ui;
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            // One chip that turns: the way the text runs now.
+            let direction = if layout.sideways {
+                t("Sideways")
+            } else {
+                t("Lengthwise")
+            };
+            if style::direction_chip(ui, direction, layout.sideways, media.is_continuous())
+                .on_hover_text(t("Click or Ctrl+R turns the text"))
+                .clicked()
+            {
+                changed.sideways = !layout.sideways;
+            }
+            if style::chip(ui, t("Fill lines"), layout.fill_lines, None)
+                .on_hover_text(t("Every line as large as fits the width (Ctrl+F)"))
+                .clicked()
+            {
+                changed.fill_lines = !layout.fill_lines;
+            }
+
+            left_ui.min_rect().right()
+        };
+
+        // On the right, from the right: length (continuous tape only), cut, then the text size
+        // when there is room for it (else on a row of its own below, on the right too).
+        let mut right_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(bar)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        let ui = &mut bar_ui;
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let mut changed = layout;
-
-        // One chip that turns: the way the text runs now.
-        let direction = if layout.sideways {
-            t("Sideways")
-        } else {
-            t("Lengthwise")
-        };
-        if style::direction_chip(ui, direction, layout.sideways, media.is_continuous())
-            .on_hover_text(t("Click or Ctrl+R turns the text"))
-            .clicked()
         {
-            changed.sideways = !layout.sideways;
-        }
-        if style::chip(ui, t("Fill lines"), layout.fill_lines, None)
-            .on_hover_text(t("Every line as large as fits the width (Ctrl+F)"))
-            .clicked()
-        {
-            changed.fill_lines = !layout.fill_lines;
-        }
-
-        // On the right, from the right: length (continuous tape only), then cut.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let ui = &mut right_ui;
+            ui.spacing_mut().item_spacing.x = 4.0;
             if media.is_continuous() {
                 for times in LENGTHS.into_iter().rev() {
                     let name = if times == 0 {
@@ -922,31 +968,48 @@ impl App {
             }
 
             // A Zebra has no cutter: its labels are torn off.
-            if !media.has_cutter() {
-                return;
-            }
-            for (cut, name, hint) in [
-                (Cut::Off, t("off"), t("Don't cut: tear off by hand")),
-                (Cut::Batch, t("batch"), t("Cut once, after the last label")),
-                (Cut::Each, t("each"), t("Cut after every label")),
-            ] {
-                if style::chip(ui, name, layout.cut == cut, None)
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    changed.cut = cut;
+            if media.has_cutter() {
+                for (cut, name, hint) in [
+                    (Cut::Off, t("off"), t("Don't cut: tear off by hand")),
+                    (Cut::Batch, t("batch"), t("Cut once, after the last label")),
+                    (Cut::Each, t("each"), t("Cut after every label")),
+                ] {
+                    if style::chip(ui, name, layout.cut == cut, None)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        changed.cut = cut;
+                    }
                 }
+                ui.label(
+                    RichText::new(t("Cut"))
+                        .font(style::regular(14.0))
+                        .color(c.muted),
+                );
             }
-            ui.label(
-                RichText::new(t("Cut"))
-                    .font(style::regular(14.0))
-                    .color(c.muted),
+            if media.is_continuous() || media.has_cutter() {
+                ui.add_space(TEXT_SIZE_GAP);
+            }
+            let room = ui.min_rect().left() - left_edge - TEXT_SIZE_GAP;
+            if room >= TEXT_SIZE_WIDTH {
+                text_size(ui, media, &mut changed, c);
+            } else {
+                own_row = true;
+            }
+        }
+        if own_row {
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar.translate(egui::vec2(0.0, 30.0)))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
-        });
+            text_size(&mut row_ui, media, &mut changed, c);
+        }
 
         if changed != layout {
             self.set_layout(media, changed);
         }
+        own_row
     }
 
     /// The printer used, as a chip with its status dot; with several, a click opens the list:
@@ -987,20 +1050,32 @@ impl App {
                 self.chosen = None;
             }
             ui.separator();
-            for index in 0..self.printers.len() {
+            // Those that answer first; below a line the others, by the name they last had.
+            let (online, offline): (Vec<usize>, Vec<usize>) = (0..self.printers.len())
+                .partition(|&index| matches!(self.printers[index].state(), State::Online { .. }));
+            for &index in &online {
                 let link = &self.printers[index];
                 let (text, dot) = describe(&link.host, &link.state(), &self.settings, c);
-                let picked = self.chosen == Some(index);
-                let row = ui
-                    .horizontal(|ui| {
-                        let (spot, _) =
-                            ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(spot.center(), 4.5, dot);
-                        ui.selectable_label(picked, RichText::new(&text).font(style::medium(14.0)))
-                    })
-                    .inner;
-                if row.clicked() {
+                if printer_row(ui, &text, dot, self.chosen == Some(index)).clicked() {
                     self.chosen = Some(index);
+                }
+            }
+            if !offline.is_empty() {
+                if !online.is_empty() {
+                    ui.separator();
+                }
+                ui.label(
+                    RichText::new(t("Not answering"))
+                        .font(style::regular(13.0))
+                        .color(c.muted),
+                );
+                for &index in &offline {
+                    let link = &self.printers[index];
+                    let (_, dot) = describe(&link.host, &link.state(), &self.settings, c);
+                    let name = self.settings.known_as(&link.host);
+                    if printer_row(ui, &name, dot, self.chosen == Some(index)).clicked() {
+                        self.chosen = Some(index);
+                    }
                 }
             }
         });
@@ -1040,6 +1115,29 @@ impl App {
             };
             ui.ctx().set_theme(theme);
             self.settings.theme = code.to_owned();
+            self.save();
+        }
+    }
+
+    /// Remembers what each printer that answers is called, to show it by that name while it
+    /// doesn't (saved when it changes).
+    fn remember_names(&mut self) {
+        let mut changed = false;
+        for link in &self.printers {
+            if let State::Online { model, name, .. } = link.state() {
+                let known = printer_name(&link.host, model.as_deref(), name.as_deref());
+                let options = self
+                    .settings
+                    .printer_options
+                    .entry(link.host.clone())
+                    .or_default();
+                if options.known_as != known {
+                    options.known_as = known;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
             self.save();
         }
     }
@@ -1094,14 +1192,32 @@ impl App {
                 );
                 ui.add_space(10.0);
 
+                // The printers set, in a list of their own.
                 let mut remove = None;
+                egui::Frame::new()
+                    .fill(c.ink)
+                    .stroke(egui::Stroke::new(1.0, c.rule))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if self.printers.is_empty() {
+                    ui.label(
+                        RichText::new(t("No printers yet: plug one in or add one below"))
+                            .font(style::regular(14.0))
+                            .color(c.muted),
+                    );
+                }
                 for (index, link) in self.printers.iter().enumerate() {
+                    if index > 0 {
+                        ui.separator();
+                    }
                     let state = link.state();
                     let (text, dot) = describe(&link.host, &state, &self.settings, c);
                     // A Zebra: the label length it measured (it can't tell the width).
                     let zebra = match &state {
                         State::Online {
-                            status: Status::Zebra(status),
+                            status: PrinterStatus::Zebra(status),
                             ..
                         } => Some(status.label_length),
                         _ => None,
@@ -1126,10 +1242,8 @@ impl App {
                             {
                                 remove = Some(index);
                             }
-                            if let Some(measured) = zebra {
-                                if zebra_labels(ui, &mut self.settings, &link.host, measured) {
-                                    changed = true;
-                                }
+                            // A Zebra's settings go on a line of their own, below.
+                            if zebra.is_some() {
                                 return;
                             }
                             let options = self
@@ -1153,13 +1267,28 @@ impl App {
                             }
                         });
                     });
+                    if let Some(measured) = zebra {
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            if zebra_options(ui, &mut self.settings, &link.host, measured) {
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                 }
+                    });
                 if let Some(index) = remove {
                     self.settings.printers.remove(index);
                     self.printers.remove(index);
                     self.chosen = None;
                     changed = true;
                 }
+
+                // Adding: what is plugged in, an address, the search.
+                ui.add_space(18.0);
+                ui.label(RichText::new(t("Add a printer")).font(style::semibold(19.0)));
+                ui.add_space(4.0);
                 if self.usb_section(ui, &ctx) {
                     changed = true;
                 }
@@ -1200,7 +1329,9 @@ impl App {
                     changed = true;
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(18.0);
+                ui.label(RichText::new(t("General")).font(style::semibold(19.0)));
+                ui.add_space(4.0);
                 if ui
                     .checkbox(
                         &mut self.settings.close_after_print,
@@ -1312,37 +1443,19 @@ impl App {
                 let ctx = ctx.clone();
                 let known = known.clone();
                 std::thread::spawn(move || {
-                    let mut found: Vec<Found> = ql_raster::usb::find_all()
-                        .into_iter()
-                        .map(|printer| {
-                            if printer.brand == Brand::Zebra {
-                                return (printer.address, "Zebra · USB".to_owned());
-                            }
-                            // Not over USB when it answers on the network.
-                            let model = crate::printer::network_status(&printer.address)
-                                .map_or_else(
-                                    || ql_raster::usb::query_status(&printer.address),
-                                    Ok,
-                                )
-                                .map_or_else(|_| "Brother QL".to_owned(), |status| {
-                                    format!("Brother {}", status.model)
-                                });
-                            (printer.address, format!("{model} · USB"))
-                        })
-                        .collect();
-                    found.extend(
-                        ql_raster::net::discover(Duration::from_millis(1500), &known)
+                    let found: Vec<Found> =
+                        ql_raster::search::printers(Duration::from_millis(1500), &known)
                             .into_iter()
-                            .filter(ql_raster::net::Found::is_brother_ql)
-                            .map(|device| {
+                            .map(|printer| {
                                 // The printer's own name first (`LabelPrinter_2`), when set.
-                                let what = match device.name {
-                                    Some(name) => format!("{name} · {}", device.model),
-                                    None => device.model,
+                                let what = match (&printer.name, printer.is_usb()) {
+                                    (_, true) => format!("{} · USB", printer.model),
+                                    (Some(name), false) => format!("{name} · {}", printer.model),
+                                    (None, false) => printer.model.clone(),
                                 };
-                                (device.address.to_string(), what)
-                            }),
-                    );
+                                (printer.address, what)
+                            })
+                            .collect();
                     let _ = sender.send(found);
                     ctx.request_repaint();
                 });
@@ -1515,6 +1628,158 @@ pub(crate) fn shape(media: &Media, layout: Layout) -> (Length, Run) {
     (length, run)
 }
 
+/// The width [`text_size`] takes, and the space before it.
+const TEXT_SIZE_WIDTH: f32 = 104.0;
+const TEXT_SIZE_GAP: f32 = 10.0;
+
+/// The text size as a slider between a small and a large A: the margin around the text the
+/// other way round, right the smallest margin (the largest text). Unset it stands at the
+/// automatic margin; a double-click goes back to that. One block of [`TEXT_SIZE_WIDTH`], in
+/// any layout.
+fn text_size(ui: &mut Ui, media: &Media, layout: &mut Layout, c: &style::Palette) {
+    let per_mm = media.dpi().dots_per_mm();
+    let auto_mm = TextLabel::new("").margin_dots(u32::from(media.print_pins)) / per_mm;
+    let mm = layout
+        .margin
+        .map_or(auto_mm, |tenths| f32::from(tenths) / 10.0);
+    // Margins up to a quarter of the label's shorter side, in half millimetres.
+    let shorter = match media.length_mm {
+        0 => f32::from(media.width_mm),
+        length => f32::from(media.width_mm.min(length)),
+    };
+    let most = ((shorter / 4.0 * 2.0).floor() / 2.0).max(1.0);
+    let size = most - mm.clamp(0.0, most);
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(TEXT_SIZE_WIDTH, 26.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("A").font(style::semibold(12.0)).color(c.muted));
+            let hint = tf(
+                "Text size: right is larger, the margin around it smaller (now {mm} mm). Double-click: automatic",
+                &[("mm", &format!("{mm:.1}"))],
+            );
+            let (picked, response) = plain_slider(ui, size / most, 0.5 / most, 72.0, true, c);
+            response.on_hover_text(hint);
+            ui.label(RichText::new("A").font(style::semibold(19.0)).color(c.muted));
+            match picked {
+                Some(Pick::Automatic) => layout.margin = None,
+                Some(Pick::At(fraction)) => {
+                    // In half millimetres; within 0 to `most` (a quarter of a label): tenths fit
+                    // a u8.
+                    let mm = ((most - fraction * most) * 2.0).round() / 2.0;
+                    layout.margin = Some((mm * 10.0).round().clamp(0.0, 255.0) as u8);
+                }
+                None => {}
+            }
+        },
+    );
+}
+
+/// Whole mouse wheel notches this frame over the widget `id`, up positive; a touchpad's
+/// points add up to notches (40 a notch) from frame to frame. Takes the scrolling, so nothing
+/// around scrolls with it.
+fn wheel_notches(ui: &mut Ui, id: egui::Id) -> f32 {
+    let delta = ui.input_mut(|input| {
+        let mut delta = 0.0;
+        for event in &input.events {
+            if let egui::Event::MouseWheel {
+                unit, delta: wheel, ..
+            } = event
+            {
+                delta += match unit {
+                    egui::MouseWheelUnit::Point => wheel.y / 40.0,
+                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => wheel.y,
+                };
+            }
+        }
+        input.smooth_scroll_delta = egui::Vec2::ZERO;
+        delta
+    });
+    ui.data_mut(|data| {
+        let kept = data.get_temp_mut_or_default::<f32>(id.with("wheel"));
+        *kept += delta;
+        let whole = kept.trunc();
+        *kept -= whole;
+        whole
+    })
+}
+
+/// What the size slider was set to.
+enum Pick {
+    /// A place on the rail, 0 (left) to 1 (right).
+    At(f32),
+    /// Back to automatic (a double-click).
+    Automatic,
+}
+
+/// A slider drawn plainly, `width` wide: a grey rail, green up to the handle, a white handle
+/// with a green ring; `at` is where the handle stands, 0 to 1. `set` off: no value of its own
+/// (as automatic, as on the printer), drawn grey. The mouse wheel over it moves it `step` a
+/// notch, up to the right (and doesn't scroll what it is in). What was picked (a
+/// double-click: back to that), and the response (for a hint).
+fn plain_slider(
+    ui: &mut Ui,
+    at: f32,
+    step: f32,
+    width: f32,
+    set: bool,
+    c: &style::Palette,
+) -> (Option<Pick>, egui::Response) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click_and_drag());
+    let radius = 8.0;
+    let rail = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + radius, rect.center().y - 3.0),
+        egui::pos2(rect.right() - radius, rect.center().y + 3.0),
+    );
+    let picked = if response.double_clicked() {
+        Some(Pick::Automatic)
+    } else if response.dragged() || response.clicked() {
+        response
+            .interact_pointer_pos()
+            .map(|pointer| Pick::At(((pointer.x - rail.left()) / rail.width()).clamp(0.0, 1.0)))
+    } else if response.hovered() {
+        let notches = wheel_notches(ui, response.id);
+        (notches != 0.0).then(|| Pick::At((at + notches * step).clamp(0.0, 1.0)))
+    } else {
+        None
+    };
+    let (shown, set) = match &picked {
+        Some(Pick::At(fraction)) => (*fraction, true),
+        _ => (at.clamp(0.0, 1.0), set),
+    };
+    let colour = if set { c.accent } else { c.muted };
+    let x = rail.left() + shown * rail.width();
+    let painter = ui.painter();
+    painter.rect_filled(rail, CornerRadius::same(3), c.rule);
+    if set {
+        painter.rect_filled(
+            egui::Rect::from_min_max(rail.min, egui::pos2(x, rail.max.y)),
+            CornerRadius::same(3),
+            colour,
+        );
+    }
+    let hot = response.hovered() || response.dragged();
+    let handle = egui::pos2(x, rail.center().y);
+    painter.circle_filled(
+        handle + egui::vec2(0.0, 1.0),
+        radius,
+        Color32::from_black_alpha(40),
+    );
+    painter.circle(
+        handle,
+        if hot { radius + 1.0 } else { radius },
+        Color32::WHITE,
+        egui::Stroke::new(2.0, colour),
+    );
+    (
+        picked,
+        response.on_hover_cursor(egui::CursorIcon::PointingHand),
+    )
+}
+
 /// Switches resident mode on or off (Windows; elsewhere nothing to do).
 fn switch_resident(on: bool, hotkey: &str) -> Result<(), String> {
     #[cfg(windows)]
@@ -1578,12 +1843,31 @@ fn dimension(
     }
 }
 
-/// The labels a Zebra has, to pick (it can't tell): the standard sizes, those as long as it
-/// measured (`measured` dots) marked; whether one was picked.
-fn zebra_labels(ui: &mut Ui, settings: &mut Settings, host: &str, measured: u32) -> bool {
+/// A Zebra's darkest setting (`~SD`).
+const MAX_DARKNESS: u8 = 30;
+
+/// Speeds a GK420t prints at, in inches per second.
+const ZEBRA_SPEEDS: [u8; 4] = [2, 3, 4, 5];
+
+/// A Zebra's settings, on a line of their own: the labels it has, to pick (it can't tell: the
+/// standard sizes, those as long as it measured, `measured` dots, marked), its speed and its
+/// darkness (or as set on the printer); whether one changed.
+fn zebra_options(ui: &mut Ui, settings: &mut Settings, host: &str, measured: u32) -> bool {
+    let c = style::palette(ui.ctx());
+    let caption = |ui: &mut Ui, text: &str| {
+        ui.label(
+            RichText::new(text)
+                .font(style::regular(14.0))
+                .color(c.muted),
+        );
+    };
     let current = settings.zebra_media(host, measured);
     let fits = Media::zebra_measured(measured);
-    let mut picked = None;
+    let options = settings.printer_options.entry(host.to_owned()).or_default();
+    let before = options.clone();
+    let as_set = t("as set on the printer");
+
+    caption(ui, t("Labels"));
     egui::ComboBox::from_id_salt(("zebra_labels", host))
         .selected_text(current.to_string())
         .show_ui(ui, |ui| {
@@ -1594,7 +1878,7 @@ fn zebra_labels(ui: &mut Ui, settings: &mut Settings, host: &str, measured: u32)
                     media.to_string()
                 };
                 if ui.selectable_label(media == current, text).clicked() {
-                    picked = Some(media);
+                    options.label_size = media.id.to_owned();
                 }
             }
         })
@@ -1602,15 +1886,55 @@ fn zebra_labels(ui: &mut Ui, settings: &mut Settings, host: &str, measured: u32)
         .on_hover_text(t(
             "The labels loaded: a Zebra can't tell which, only how long they are",
         ));
-    let Some(media) = picked else {
-        return false;
-    };
-    settings
-        .printer_options
-        .entry(host.to_owned())
-        .or_default()
-        .label_size = media.id.to_owned();
-    true
+
+    ui.add_space(10.0);
+    caption(ui, t("Speed"));
+    let mm_per_second = |speed: u8| format!("{} mm/s", (f32::from(speed) * 25.4).round());
+    egui::ComboBox::from_id_salt(("zebra_speed", host))
+        .selected_text(
+            options
+                .speed
+                .map_or_else(|| as_set.to_owned(), mm_per_second),
+        )
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut options.speed, None, as_set);
+            for speed in ZEBRA_SPEEDS {
+                ui.selectable_value(&mut options.speed, Some(speed), mm_per_second(speed));
+            }
+        })
+        .response
+        .on_hover_text(t("Slower prints darker and sharper"));
+
+    ui.add_space(10.0);
+    caption(ui, t("Darkness"));
+    let at = options.darkness.map_or(0.5, |darkness| {
+        f32::from(darkness) / f32::from(MAX_DARKNESS)
+    });
+    let (picked, response) = plain_slider(
+        ui,
+        at,
+        1.0 / f32::from(MAX_DARKNESS),
+        130.0,
+        options.darkness.is_some(),
+        c,
+    );
+    response.on_hover_text(t(
+        "How dark it burns, 0 to 30: darker for a faint print, lighter when it smudges. Double-click: as set on the printer",
+    ));
+    match picked {
+        Some(Pick::Automatic) => options.darkness = None,
+        // 0 to 30.
+        Some(Pick::At(fraction)) => {
+            options.darkness = Some((fraction * f32::from(MAX_DARKNESS)).round() as u8);
+        }
+        None => {}
+    }
+    let value = options
+        .darkness
+        .map_or_else(|| as_set.to_owned(), |darkness| darkness.to_string());
+    ui.label(RichText::new(value).font(style::medium(14.0)).color(c.text));
+
+    *options != before
 }
 
 /// A printer's chip text and status dot.
@@ -1627,23 +1951,48 @@ fn describe(
             name,
         } => (
             {
-                // Its own name first, then the model without "Brother": both, when it has a
-                // name.
-                let model = model.as_deref().unwrap_or(host);
-                let printer = match name {
-                    Some(name) => format!("{name} · {}", model.trim_start_matches("Brother ")),
-                    None => model.to_owned(),
-                };
-                format!("{printer} · {}", status.media_description(settings, host))
+                let printer = printer_name(host, model.as_deref(), name.as_deref());
+                let media = crate::printer::media_description(status, settings, host);
+                format!("{printer} · {media}")
             },
-            if state.ready_media(settings, host).is_some() {
+            if crate::printer::ready_media(state, settings, host).is_some() {
                 c.accent
             } else {
                 c.alarm
             },
         ),
-        State::Offline => (tf("{host}: doesn't answer", &[("host", &host)]), c.alarm),
-        State::Checking => (tf("{host}: checking…", &[("host", &host)]), c.echo),
+        // By the name it had when it last answered, if it ever did.
+        State::Offline(_) => (
+            tf(
+                "{host}: doesn't answer",
+                &[("host", &settings.known_as(host))],
+            ),
+            c.alarm,
+        ),
+        State::Checking => (
+            tf("{host}: checking…", &[("host", &settings.known_as(host))]),
+            c.echo,
+        ),
+    }
+}
+
+/// A printer in the printer menu: its status dot and `text`, picked or not.
+fn printer_row(ui: &mut Ui, text: &str, dot: Color32, picked: bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (spot, _) = ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
+        ui.painter().circle_filled(spot.center(), 4.5, dot);
+        ui.selectable_label(picked, RichText::new(text).font(style::medium(14.0)))
+    })
+    .inner
+}
+
+/// A printer's name to show: its own name first, then the model without "Brother" (both,
+/// when it has a name: `LabelPrinter_2 · QL-710W`, `USB · Zebra GK420t`); else `host`.
+fn printer_name(host: &str, model: Option<&str>, name: Option<&str>) -> String {
+    let model = model.unwrap_or(host);
+    match name {
+        Some(name) => format!("{name} · {}", model.trim_start_matches("Brother ")),
+        None => model.to_owned(),
     }
 }
 
@@ -1653,6 +2002,7 @@ impl eframe::App for App {
         let c = style::palette(&ctx);
         self.results(&ctx);
         self.keys(&ctx);
+        self.remember_names();
 
         egui::Panel::top("quicklabel_header")
             .frame(

@@ -16,11 +16,10 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use ql_raster::job::{self, Resolution};
 use ql_raster::label::Typeface;
-use ql_raster::{Brand, Media, net, raster, usb, zebra};
+use ql_raster::media::Resolution;
+use ql_raster::{Brand, Media, Printer, PrinterStatus as Status, net, usb};
 
-use crate::printer::{Status, query_usb};
 use crate::settings::{Cut, Layout, Settings};
 use crate::{app, numbering};
 
@@ -28,7 +27,7 @@ const EXAMPLES: &str = "\
 Examples:
   quicklabel \"Rack 4\" \"**do not move**\"       two lines, on the first printer that is ready
   quicklabel -p 2 -n 10 \"Box {N}\"               ten labels, Box 1 to Box 10, on printer 2
-  quicklabel --sideways --length 2 --cut batch \"Spare parts\"
+  quicklabel --sideways --length 2 --cut batch --margin 1 \"Spare parts\"
   quicklabel --font serif --no-hq \"Archive\\n2026\"
   echo Hello | quicklabel -                      the text from stdin
   quicklabel --png label.png \"Test\"             the label as an image, not printed
@@ -93,6 +92,11 @@ pub struct Args {
     /// or free (as long as the text needs).
     #[arg(long, value_name = "free|1|2|3", value_parser = parse_length, help_heading = "Layout")]
     pub length: Option<u8>,
+
+    /// The margin around the text in mm (0 to 25, in tenths: 1.5), or auto; smaller makes the
+    /// text larger.
+    #[arg(long, value_name = "MM|auto", value_parser = parse_margin, help_heading = "Layout")]
+    pub margin: Option<Margin>,
 
     /// The typeface.
     #[arg(long, value_enum, help_heading = "Layout")]
@@ -194,6 +198,24 @@ fn parse_length(value: &str) -> Result<u8, String> {
     }
 }
 
+/// A margin from the command line: tenths of a mm, or automatic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Margin(Option<u8>);
+
+fn parse_margin(value: &str) -> Result<Margin, String> {
+    if value == "auto" {
+        return Ok(Margin(None));
+    }
+    value
+        .replace(',', ".")
+        .parse::<f32>()
+        .ok()
+        .filter(|mm| (0.0..=25.0).contains(mm))
+        // Within 0 to 250 tenths: fits a u8.
+        .map(|mm| Margin(Some((mm * 10.0).round() as u8)))
+        .ok_or_else(|| "auto or 0 to 25 (mm)".to_owned())
+}
+
 impl Args {
     /// Whether this is a command-line run (no window).
     #[must_use]
@@ -211,6 +233,7 @@ impl Args {
             (self.fill_lines || self.no_fill_lines, "--fill-lines"),
             (self.cut.is_some(), "--cut"),
             (self.length.is_some(), "--length"),
+            (self.margin.is_some(), "--margin"),
             (self.font.is_some(), "--font"),
             (self.hq || self.no_hq, "--hq"),
             (self.png.is_some(), "--png"),
@@ -302,7 +325,12 @@ fn ask_printers(addresses: &[String]) -> Vec<Answer> {
             // Unplugged, whatever the network says (Windows knows, the printer isn't asked).
             _ if !usb::is_present(address) => (Err("not plugged in".to_owned()), None),
             Some((network, _, status)) => (Ok(Status::Brother(status.clone())), Some(*network)),
-            None => (query_usb(address).map_err(|error| error.to_string()), None),
+            None => (
+                Printer::new(address)
+                    .status()
+                    .map_err(|error| error.to_string()),
+                None,
+            ),
         };
         let printer = status
             .as_ref()
@@ -346,7 +374,7 @@ fn list_printers(search: bool) {
         let tape = answer
             .status
             .as_ref()
-            .map(|status| status.media_description(&settings, &answer.address))
+            .map(|status| crate::printer::media_description(status, &settings, &answer.address))
             .unwrap_or_default();
         let same = answer
             .same_as
@@ -486,6 +514,9 @@ fn layout(args: &Args, settings: &Settings, media: &Media) -> Layout {
     if let Some(length) = args.length {
         layout.length = length;
     }
+    if let Some(Margin(margin)) = args.margin {
+        layout.margin = margin;
+    }
     layout
 }
 
@@ -509,8 +540,7 @@ fn print(args: &Args) -> Result<String, String> {
         Err(error) => return Err(error),
     };
     let media = match &target {
-        Some((address, status)) => status
-            .media(&settings, address)
+        Some((address, status)) => crate::printer::media(status, &settings, address)
             .ok_or_else(|| format!("{address}: no known tape loaded"))?,
         None => Media::by_id("62").expect("62 mm is in the media table"),
     };
@@ -535,6 +565,7 @@ fn print(args: &Args) -> Result<String, String> {
         .map(|index| {
             let label = ql_raster::label::TextLabel::new(&numbering::fill(&text, index))
                 .fill_lines(layout.fill_lines)
+                .margin(layout.margin_dots(media))
                 .typeface(typeface);
             match resolution {
                 Resolution::Normal => label.render(across, length, run),
@@ -562,23 +593,10 @@ fn print(args: &Args) -> Result<String, String> {
     }
 
     let (address, status) = target.expect("chosen when printing");
-    let bytes = match &status {
-        Status::Zebra(_) => zebra::pages_bytes(&labels, &zebra::Settings::default()),
-        Status::Brother(brother) => {
-            let pages = labels
-                .iter()
-                .map(|bitmap| raster::raster_lines_at(bitmap, media, resolution))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            let pages: Vec<&[_]> = pages.iter().map(Vec::as_slice).collect();
-            let compression = if brother.model.compression() {
-                job::Compression::Tiff
-            } else {
-                job::Compression::None
-            };
-            job::pages_bytes(&pages, media, layout.cut.job(), resolution, compression)
-        }
-    };
+    let options = settings.job_options(&address, layout.cut.job(), resolution);
+    let bytes = status
+        .job_bytes(&labels, media, &options)
+        .map_err(|error| error.to_string())?;
     // QUICKLABEL_JOB: the job's bytes to a file instead of the printer.
     if let Some(path) = std::env::var_os("QUICKLABEL_JOB") {
         std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
@@ -632,6 +650,8 @@ mod tests {
             "batch",
             "--length",
             "free",
+            "--margin",
+            "1,5",
             "-n",
             "3",
             "Box {n}",
@@ -642,7 +662,11 @@ mod tests {
         assert!(!layout.fill_lines);
         assert_eq!(layout.cut, Cut::Batch);
         assert_eq!(layout.length, 0);
+        assert_eq!(layout.margin, Some(15));
         assert_eq!(parsed.copies, 3);
+        assert!(Args::try_parse_from(["quicklabel", "--margin", "30", "x"]).is_err());
+        let auto = args(&["--margin", "auto", "x"]);
+        assert_eq!(auto.margin, Some(Margin(None)));
         assert!(Args::try_parse_from(["quicklabel", "--length", "11", "x"]).is_err());
         assert!(Args::try_parse_from(["quicklabel", "-n", "0", "x"]).is_err());
     }
