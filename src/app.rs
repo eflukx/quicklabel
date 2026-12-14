@@ -139,12 +139,16 @@ pub fn run(
                 .map(|host| start_link(host, &ctx))
                 .collect();
             let show_printers = settings.printers.is_empty();
+            let chosen = settings
+                .printers
+                .iter()
+                .position(|host| *host == settings.chosen_printer);
             let text = text.unwrap_or_else(|| settings.last_text.clone());
 
             Ok(Box::new(App {
                 settings,
                 printers,
-                chosen: None,
+                chosen,
                 tried: Vec::new(),
                 text,
                 preview: None,
@@ -1047,7 +1051,7 @@ impl App {
                 .selectable_label(self.chosen.is_none(), automatic)
                 .clicked()
             {
-                self.chosen = None;
+                self.choose(None);
             }
             ui.separator();
             // Those that answer first; below a line the others, by the name they last had.
@@ -1057,7 +1061,7 @@ impl App {
                 let link = &self.printers[index];
                 let (text, dot) = describe(&link.host, &link.state(), &self.settings, c);
                 if printer_row(ui, &text, dot, self.chosen == Some(index)).clicked() {
-                    self.chosen = Some(index);
+                    self.choose(Some(index));
                 }
             }
             if !offline.is_empty() {
@@ -1074,7 +1078,7 @@ impl App {
                     let (_, dot) = describe(&link.host, &link.state(), &self.settings, c);
                     let name = self.settings.known_as(&link.host);
                     if printer_row(ui, &name, dot, self.chosen == Some(index)).clicked() {
-                        self.chosen = Some(index);
+                        self.choose(Some(index));
                     }
                 }
             }
@@ -1146,6 +1150,16 @@ impl App {
     fn keep_text(&mut self) {
         if self.settings.last_text != self.text {
             self.settings.last_text.clone_from(&self.text);
+            self.save();
+        }
+    }
+
+    /// Picks the printer at `index` (`None`: automatic), remembered for the next start.
+    fn choose(&mut self, index: Option<usize>) {
+        self.chosen = index;
+        let host = index.map_or_else(String::new, |index| self.printers[index].host.clone());
+        if self.settings.chosen_printer != host {
+            self.settings.chosen_printer = host;
             self.save();
         }
     }
@@ -1279,9 +1293,16 @@ impl App {
                 }
                     });
                 if let Some(index) = remove {
-                    self.settings.printers.remove(index);
+                    let host = self.settings.printers.remove(index);
                     self.printers.remove(index);
-                    self.chosen = None;
+                    if host == self.settings.chosen_printer {
+                        self.settings.chosen_printer.clear();
+                    }
+                    self.chosen = self
+                        .settings
+                        .printers
+                        .iter()
+                        .position(|host| *host == self.settings.chosen_printer);
                     changed = true;
                 }
 

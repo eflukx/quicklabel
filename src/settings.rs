@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// Printer addresses (host name or IP), in order of preference.
     pub printers: Vec<String>,
+    /// The printer picked in the window (its address); empty: automatic, the first ready.
+    pub chosen_printer: String,
     /// `en` or `nl`; empty: from the system (Dutch Windows: Dutch).
     pub language: String,
     /// `light` or `dark`; empty: as Windows is set.
